@@ -13,31 +13,50 @@ any = AnyType("*")
 
 
 def _unload_caption_models():
-    """从 sys.modules 中找到 CaptionModelWrapper 并卸载"""
+    """尽力卸载木叶 Caption 模型；找不到或不可用时跳过，不能拖垮显存释放节点本身。"""
+
+    def try_module(key, mod):
+        try:
+            wrapper_cls = getattr(mod, "CaptionModelWrapper", None)
+            if wrapper_cls is None:
+                return None
+            # 不要用 hasattr 探测 torch 自定义类：属性不存在时它会抛 RuntimeError，
+            # 而不是返回 False。直接取 unload_all 并用外层 try 兜底。
+            unload_all = getattr(wrapper_cls, "unload_all", None)
+            if not callable(unload_all):
+                return None
+            freed = unload_all()
+            print(f"[木叶·显存释放] 通过 {key} 找到并卸载 Caption 模型")
+            return freed if freed is not None else 0
+        except Exception as e:
+            print(f"[木叶·显存释放] {key} Caption 模型卸载失败(忽略): {e}")
+            return None
+
     mod_name = "image2prompt.model_loader"
-    if mod_name not in sys.modules:
-        # 尝试找所有可能加载了的 model_loader 模块
-        found = False
-        for key, mod in list(sys.modules.items()):
-            if hasattr(mod, "CaptionModelWrapper"):
-                wrapper_cls = getattr(mod, "CaptionModelWrapper", None)
-                if wrapper_cls is not None and hasattr(wrapper_cls, "_instances"):
-                    freed = wrapper_cls.unload_all()
-                    found = True
-                    print(f"[木叶·显存释放] 通过 {key} 找到并卸载 Caption 模型")
-                    return freed
-        if not found:
-            print("[木叶·显存释放] 未找到 model_loader 模块，尝试直接扫描 GPU 引用...")
-        return 0
+    if mod_name in sys.modules:
+        result = try_module(mod_name, sys.modules[mod_name])
+        if result is not None:
+            return result
 
-    mod = sys.modules[mod_name]
-    wrapper_cls = getattr(mod, "CaptionModelWrapper", None)
-    if wrapper_cls is None or not hasattr(wrapper_cls, "_instances"):
-        print("[木叶·显存释放] CaptionModelWrapper 不符合预期")
-        return 0
+    # 兜底：只扫描 image2prompt 相关模块。
+    # 不要扫 torch.classes：里面有同名的 torch 自定义类，getattr 会抛
+    # RuntimeError（Tried to instantiate class 'CaptionModelWrapper...'）。
+    for key, mod in list(sys.modules.items()):
+        if key == mod_name:
+            continue
+        if "image2prompt" not in key:
+            continue
+        try:
+            if getattr(mod, "CaptionModelWrapper", None) is None:
+                continue
+        except Exception:
+            continue
+        result = try_module(key, mod)
+        if result is not None:
+            return result
 
-    freed = wrapper_cls.unload_all()
-    return freed
+    print("[木叶·显存释放] 未找到可用的 Caption model_loader，跳过")
+    return 0
 
 
 class 显存释放:
@@ -66,7 +85,11 @@ class 显存释放:
         print("[木叶·显存释放] 开始清理显存...")
 
         # 1. 先卸载木叶 Caption 模型（在 ComfyUI unload 之前，因为后面会清缓存）
-        freed = _unload_caption_models()
+        try:
+            freed = _unload_caption_models()
+        except Exception as e:
+            print(f"[木叶·显存释放] Caption 清理跳过: {e}")
+            freed = 0
 
         # 3. 卸载 ComfyUI 管理的所有模型
         try:

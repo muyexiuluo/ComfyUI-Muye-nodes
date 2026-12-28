@@ -50,26 +50,82 @@ def _mask01(m):
     return a
 
 
-def _pick_preview_png(w, h):
-    """扫 temp/output，找 (h,w) 尺寸匹配、60s 内最新的预览 PNG（= 954 的好脸落盘文件）"""
+def _trigger_u8(trigger):
+    """把 trigger 张量转成可比较的 uint8 HWC；若它已经是被覆盖后的近黑二值图，则视为不可用。"""
+    if trigger is None or isinstance(trigger, (list, tuple)):
+        return None
+    try:
+        u = _img_to_uint8(trigger)
+        if not _looks_like_image(u):
+            return None
+        return u
+    except Exception:
+        return None
+
+
+def _looks_like_image(u8):
+    if u8 is None or u8.ndim != 3 or u8.shape[2] < 3:
+        return False
+    if float(u8.max()) <= 12 or float(u8.mean()) <= 1.0:
+        return False
+    # 正常修复脸是连续色调；被污染的二值图只有极少数灰度级。
+    try:
+        if np.unique(u8[::4, ::4]).size < 8:
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _pick_preview_png(w, h, trigger=None):
+    """扫 temp/output，找 (h,w) 尺寸匹配、60s 内、且不是 comfy.compare.* 的预览 PNG。
+
+    如果 trigger 在节点入口还是好脸，就选与它像素最接近的候选（同一轮 Detailer 直出）；
+    否则退回 60s 内最新的候选。返回 (path, trigger_matched, best_diff)。
+    """
+    # 必须在读取原图/做任何大拷贝之前先把 trigger 的内容快照下来。
+    trig = _trigger_u8(trigger)
     now = time.time()
-    best = (0.0, None)
+    candidates = []
     for d in SCAN_DIRS:
         if not os.path.isdir(d):
             continue
         for p in glob.glob(os.path.join(d, '*.png')):
             try:
+                # 9/21 事故：Compare Images 的产物与预览共用 temp 命名空间，
+                # 不能因为“同尺寸 + 最新”就把它当成这一轮的脸。
+                if os.path.basename(p).startswith('comfy.compare.'):
+                    continue
                 st = os.stat(p)
                 if now - st.st_mtime > FILE_WINDOW_SEC:
                     continue
-                if st.st_mtime <= best[0]:
-                    continue
                 img = cv2.imread(p, cv2.IMREAD_COLOR)
-                if img is not None and img.shape[0] == h and img.shape[1] == w:
-                    best = (st.mtime if hasattr(st, 'mtime') else st.st_mtime, p)
+                if img is None or img.shape[0] != h or img.shape[1] != w:
+                    continue
+                rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                if not _looks_like_image(rgb):
+                    continue
+                candidates.append((st.st_mtime, p, rgb))
             except Exception:
                 continue
-    return best[1]
+
+    if not candidates:
+        return None, False, None
+
+    if trig is not None and trig.shape[:2] == (h, w):
+        best = None
+        for mtime, p, rgb in candidates:
+            try:
+                diff = float(np.abs(rgb.astype(np.int16) - trig.astype(np.int16)).mean())
+                if best is None or diff < best[0]:
+                    best = (diff, mtime, p)
+            except Exception:
+                continue
+        if best is not None and best[0] <= 2.0:
+            return best[2], True, best[0]
+
+    newest = max(candidates, key=lambda x: x[0])
+    return newest[1], False, None
 
 
 class 面部粘贴磁盘读取:
@@ -112,17 +168,28 @@ class 面部粘贴磁盘读取:
             ch, cw = h, w
 
         # ---- 脸：从本次 run 的 954 预览落盘文件读（trigger 保证已落盘）----
-        src_path = _pick_preview_png(cw, ch)
-        if src_path is None:
-            print('[面部粘贴（磁盘读取）] 未找到 %dx%d 预览文件（60s 窗口），原样返回' % (cw, ch), flush=True)
-            return (原图,)
-        crop_u8 = cv2.cvtColor(cv2.imread(src_path, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-        if crop_u8 is None:
-            print('[面部粘贴（磁盘读取）] 预览文件读取失败 %s，原样返回' % src_path, flush=True)
-            return (原图,)
-        age = time.time() - os.stat(src_path).st_mtime
-        print('[面部粘贴（磁盘读取）] 脸源=%s age=%.1fs mean=%.5f' % (
-            src_path, age, crop_u8.mean() / 255.0), flush=True)
+        trigger_u8 = _trigger_u8(trigger)
+        if trigger_u8 is not None and trigger_u8.shape[:2] == (ch, cw):
+            # 入口这张脸还是好的：直接用它，不读盘。只有它已经被污染成二值图时才回读预览文件。
+            crop_u8 = trigger_u8.copy()
+            src_path = '<trigger>'
+            trigger_matched = True
+            trigger_diff = 0.0
+        else:
+            src_path, trigger_matched, trigger_diff = _pick_preview_png(cw, ch, trigger=trigger)
+            if src_path is None:
+                msg = '[面部粘贴（磁盘读取）] 未找到 %dx%d 预览文件（60s 窗口）' % (cw, ch)
+                print(msg, flush=True)
+                raise RuntimeError(msg)
+            src_img = cv2.imread(src_path, cv2.IMREAD_COLOR)
+            if src_img is None:
+                msg = '[面部粘贴（磁盘读取）] 预览文件读取失败 %s' % src_path
+                print(msg, flush=True)
+                raise RuntimeError(msg)
+            crop_u8 = cv2.cvtColor(src_img, cv2.COLOR_BGR2RGB)
+        age = 0.0 if src_path == '<trigger>' else time.time() - os.stat(src_path).st_mtime
+        print('[面部粘贴（磁盘读取）] 脸源=%s age=%.1fs mean=%.5f trigger_match=%s diff=%s' % (
+            src_path, age, crop_u8.mean() / 255.0, trigger_matched, trigger_diff), flush=True)
 
         # ---- 磁盘备份(证据链) ----
         try:
@@ -132,6 +199,8 @@ class 面部粘贴磁盘读取:
             cv2.imwrite(os.path.join(d, 'crop.png'), cv2.cvtColor(crop_u8, cv2.COLOR_RGB2BGR))
             with open(os.path.join(d, 'src.txt'), 'w', encoding='utf-8') as f:
                 f.write(src_path + '\n')
+            with open(os.path.join(d, 'match.txt'), 'w', encoding='utf-8') as f:
+                f.write('trigger_matched=%s\ntrigger_diff=%s\n' % (trigger_matched, trigger_diff))
         except Exception as e:
             print('[面部粘贴（磁盘读取）] evidence err %r' % e, flush=True)
 
