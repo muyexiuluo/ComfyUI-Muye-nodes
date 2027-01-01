@@ -61,6 +61,8 @@ _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]+(?:['’\-][A-Za-z]+)*")
+_DIALOGUE_BLOCK_RE = re.compile(r"(?is)<d>.*?</d>")
+_MEDIA_LABEL_RE = re.compile(r"<\s*(Picture|Video|Audio)\s+(\d+)\s*>")
 
 # 内部观察、蓝图只作为写作材料，不占用最终输出的 8192 长度。
 DOSSIER_MAX_TOKENS = 2560
@@ -91,10 +93,109 @@ def _prompt_language(text):
     return "zh" if cjk_count >= latin_count else "en"
 
 
+def _strip_dialogue_blocks(text):
+    return _DIALOGUE_BLOCK_RE.sub(" ", text or "")
+
+
+def _map_outside_dialogue(text, func):
+    """只处理 <d>...</d> 之外的文本，锁定台词原样保留。"""
+    pieces = []
+    last = 0
+    for match in _DIALOGUE_BLOCK_RE.finditer(text):
+        pieces.append(func(text[last:match.start()]))
+        pieces.append(match.group(0))
+        last = match.end()
+    pieces.append(func(text[last:]))
+    return "".join(pieces)
+
+
+def _collapse_duplicate_labels(text):
+    """把 `<Picture 1>, <Picture 1> and <Picture 1>` 这类重复标签收敛成一个。"""
+    pattern = re.compile(
+        r"(<\s*(?:Picture|Video|Audio)\s+\d+\s*>)"
+        r"(?:\s*,\s*\1)+(?:\s*,?\s*and\s+\1)?"
+    )
+    previous = None
+    while previous != text:
+        previous = text
+        text = pattern.sub(r"\1", text)
+    return text
+
+
+def _tidy_removed_labels(text):
+    text = re.sub(r"[ \t]+([,.;:!?])", r"\1", text)
+    text = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", text)
+    text = re.sub(r"\(\s*[,;:]?\s*\)", "", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return text
+
+
+def _fit_guide_media_labels(guide, n_images, n_videos, n_audios):
+    """把指南范例里超出本轮数量的编号压到已有编号，减少模型照抄不存在的标签。"""
+    limits = {"Picture": n_images, "Video": n_videos, "Audio": n_audios}
+
+    def replace(match):
+        tag, number = match.group(1), int(match.group(2))
+        count = limits[tag]
+        if count > 0 and number > count:
+            return f"<{tag} {min(number, count)}>"
+        return match.group(0)
+
+    return _collapse_duplicate_labels(_MEDIA_LABEL_RE.sub(replace, guide))
+
+
+def _label_budget_note(n_images, n_videos, n_audios, language="en"):
+    media = (("Picture", n_images), ("Video", n_videos), ("Audio", n_audios))
+    if language == "en":
+        lines = [
+            "TURN LABEL BUDGET — media actually attached this turn: "
+            f"images={n_images}, videos={n_videos}, audio={n_audios}."
+        ]
+        for tag, count in media:
+            if count > 0:
+                allowed = f"<{tag} 1>" if count == 1 else f"<{tag} 1> through <{tag} {count}>"
+                lines.append(f"Allowed {tag} labels: {allowed}. No other {tag} number exists.")
+            else:
+                lines.append(
+                    f"No {tag.lower()} is attached this turn: do not write any {tag} reference label."
+                )
+        lines.append(
+            "Labels in guides, examples, or the user's request that exceed these counts are not attached "
+            "media. Do not copy them. Do not invent a storyboard, keyframe, or reference asset to justify "
+            "an extra label. For a multi-panel collage inside one attached image, describe cells as "
+            "top-left, top-right, bottom-left, bottom-right in words, without extra picture labels."
+        )
+        return "\n".join(lines)
+
+    lines = [
+        "本轮标签预算——实际接入的参考素材："
+        f"参考图 {n_images} 张，参考视频 {n_videos} 段，参考音频 {n_audios} 个。"
+    ]
+    for tag, count in media:
+        if count > 0:
+            allowed = f"<{tag} 1>" if count == 1 else f"<{tag} 1> 到 <{tag} {count}>"
+            lines.append(f"只允许使用 {allowed}，其他 {tag} 编号不存在。")
+        else:
+            lines.append(f"本轮没有接入 {tag} 素材：不要写任何 {tag} 引用标签。")
+    lines.append(
+        "指南、范例或用户文字中超出上述数量或类型的编号都不存在，不能照抄。"
+        "不要为了凑齐编号而虚构分镜图、关键帧、音频或其他参考素材。"
+        "单张参考图若是多空格宫格，用“左上/右上/左下/右下”等文字区分，不要给分格另编图片标签。"
+    )
+    return "\n".join(lines)
+
+
 def _media_note(n_images, n_videos, n_audios):
     lines = [
         f"Reference media actually attached: images={n_images}, videos={n_videos}, audio={n_audios}. "
-        "Numbering restarts at 1 inside each media type."
+        "Numbering restarts at 1 inside each media type.",
+        "LABEL RULE (non-negotiable): examples in the guides show labels for several pictures, videos, "
+        "and audio tracks only to illustrate the format. Those extra assets are NOT attached this turn. "
+        "Never copy, renumber, or extrapolate label numbers from examples or from the user's request. "
+        "Use only labels for media actually attached; if a media type has zero attached, never write "
+        "any label of that type. Never invent a storyboard, keyframe, or reference asset to justify "
+        "an extra label.",
     ]
     if n_images:
         lines.append(f"Available image labels: <Picture 1> through <Picture {n_images}>.")
@@ -126,18 +227,29 @@ def _media_note(n_images, n_videos, n_audios):
         "Use only labels for attached media and for the working records that are actually supplied. "
         "The <REFERENCE_OBSERVATIONS> record is visual evidence from the attached media. The "
         "<CREATIVE_BLUEPRINT> record is the director's enrichment plan derived from the user's "
-        "request and that evidence. Carry both into the final H3 prompt; never copy their labels "
-        "or headings into the output. Follow the user's explicit requested changes, and fill every "
-        "gap the user left open as instructed by the Creative Direction Layer."
+        "request and that evidence. Carry both into the final H3 prompt; never copy the wrapper "
+        "tags <REFERENCE_OBSERVATIONS> or <CREATIVE_BLUEPRINT> or their section headings into the "
+        "output. Follow the user's explicit requested changes, and fill every gap the user left "
+        "open as instructed by the Creative Direction Layer."
     )
     return "\n".join(lines)
 
 
+def _writer_label_contract(n_images, n_videos, n_audios):
+    return (
+        "[OUTPUT LABEL CONTRACT — NOT PART OF THE SCENE]\n"
+        + _label_budget_note(n_images, n_videos, n_audios, "en")
+        + "\nFollow this label budget exactly in the final H3 prompt. "
+        "Do not copy this contract or its heading into the output."
+    )
+
+
 def _media_reference_problems(text, n_images, n_videos, n_audios):
     """只检查一条不可争辩的事实：输出是否引用了根本没有接入的媒体。"""
+    text = _strip_dialogue_blocks(text)
     problems = []
     for tag, count in (("Picture", n_images), ("Video", n_videos), ("Audio", n_audios)):
-        numbers = sorted({int(number) for number in re.findall(rf"<{tag}\s+(\d+)>", text)})
+        numbers = sorted({int(number) for number in re.findall(rf"<\s*{tag}\s+(\d+)\s*>", text)})
         invalid = [number for number in numbers if number < 1 or number > count]
         if invalid:
             problems.append(f"引用了不存在的 <{tag} N>：{invalid}（本轮实际为 {count} 个）")
@@ -153,6 +265,69 @@ def _media_reference_problems(text, n_images, n_videos, n_audios):
     return problems
 
 
+def _sanitize_media_labels(text, n_images, n_videos, n_audios, remap=True):
+    """清除未接入媒体的标签；remap=True 时把越界编号夹到同类型已有编号。"""
+    limits = {"Picture": n_images, "Video": n_videos, "Audio": n_audios}
+    changes = []
+
+    def clean(segment):
+        def replace(match):
+            tag, number = match.group(1), int(match.group(2))
+            count = limits[tag]
+            if 1 <= number <= count:
+                return match.group(0)
+            changes.append(f"<{tag} {number}>")
+            if not remap or count < 1:
+                return ""
+            return f"<{tag} {min(number, count)}>"
+
+        segment = _MEDIA_LABEL_RE.sub(replace, segment)
+        if remap:
+            segment = _collapse_duplicate_labels(segment)
+        return segment
+
+    sanitized = _map_outside_dialogue(text, clean)
+    if changes:
+        sanitized = _map_outside_dialogue(sanitized, _tidy_removed_labels)
+    return sanitized, changes
+
+
+def _sanitize_summary_tasks(text, n_images, n_videos, n_audios):
+    """清理 summary 任务类型里依赖未接入素材的项。"""
+    invalid = set()
+    if n_videos == 0:
+        invalid |= {"video editing", "video continuation"}
+    if n_images == 0:
+        invalid.add("keyframe completion")
+    if n_audios == 0:
+        invalid |= {"audio reuse", "audio reference"}
+    if not invalid:
+        return text, []
+    removed = []
+
+    def replace(match):
+        parts = [part.strip() for part in match.group(2).split("+") if part.strip()]
+        kept = []
+        for part in parts:
+            if part.lower().replace("_", " ") in invalid:
+                removed.append(part)
+            else:
+                kept.append(part)
+        if not kept:
+            if n_images or n_videos or n_audios:
+                kept = ["reference generation"]
+            else:
+                return match.group(1)
+        return match.group(1) + "[" + " + ".join(kept) + "]"
+
+    text = re.sub(
+        r"(?ms)^([ \t]*summary[ \t]*[:：]\s*)\[([^\]]+)\]",
+        replace,
+        text,
+    )
+    return text, removed
+
+
 def _build_system_prompt(skill_guide, custom_system, n_images, n_videos, n_audios, has_dialogue):
     custom_system = custom_system.strip() if isinstance(custom_system, str) else ""
     if skill_guide == GUIDE_SYSTEM_ONLY:
@@ -161,8 +336,9 @@ def _build_system_prompt(skill_guide, custom_system, n_images, n_videos, n_audio
         raise ValueError(f"[H3PromptWriter] 未知的技能指南模式：{skill_guide!r}")
 
     kind = "ref" if (n_images or n_videos or n_audios) else "base"
+    guide = _fit_guide_media_labels(_read_guide(kind).rstrip(), n_images, n_videos, n_audios)
     parts = [
-        _read_guide(kind).rstrip(),
+        guide,
         _read_guide("creative").rstrip(),
         _media_note(n_images, n_videos, n_audios),
     ]
@@ -183,6 +359,7 @@ def _build_system_prompt(skill_guide, custom_system, n_images, n_videos, n_audio
             + custom_system
             + "\n[/USER SYSTEM INSTRUCTIONS]"
         )
+    parts.append(_label_budget_note(n_images, n_videos, n_audios, "en"))
     return "\n\n".join(parts)
 
 
@@ -413,13 +590,14 @@ Then observe exhaustively. Describe every visible fact that would change the gen
 Write with concrete, visual, shootable words. Do not replace observation with empty words such as "premium", "striking", "atmospheric", "masterpiece", "8K", or "ultra-detailed". Describe visible details the user never mentioned just as fully: a single name or one sentence from the user does not shorten the description. Do not invent objects or people that are not in the image. Keep unclear or occluded areas explicitly uncertain. Do not write H3 fields or the final prompt, and do not lay out an action timeline; this is an observation record only."""
 
 
-def _dossier_prompts(prompt, language="zh"):
+def _dossier_prompts(prompt, language="zh", n_images=0, n_videos=0, n_audios=0):
     if language == "en":
         system = _DOSSIER_SYSTEM_EN
         user = _render_template(_DOSSIER_USER_EN, USER=prompt)
     else:
         system = _DOSSIER_SYSTEM_ZH
         user = _render_template(_DOSSIER_USER_ZH, USER=prompt)
+    user = user + "\n\n" + _label_budget_note(n_images, n_videos, n_audios, language)
     return system, user
 
 
@@ -436,16 +614,91 @@ def _run_helper_generation(CLIP, system, user, sampling, node_id, max_tokens, im
     return _clean_output(text).strip()
 
 
-def _make_dossier(CLIP, prompt, images, videos, sampling, node_id, language="zh"):
+def _repair_media_references(CLIP, text, n_images, n_videos, n_audios, sampling, node_id, max_tokens):
+    """最终输出引用了未接入的素材时：先做一次定向模型修补，再兜底确定性修正，绝不因此中止节点。"""
+    problems = _media_reference_problems(text, n_images, n_videos, n_audios)
+    if not problems:
+        return text
+    print(
+        "[H3PromptWriter] 输出引用了未接入的参考媒体：" + "；".join(problems) + "，正在自动修补",
+        flush=True,
+    )
+    system = (
+        "You are a precise editor of H3 video prompts. Fix only the attached-media reference "
+        "violations in the prompt below. Preserve every other word, section, shot, timing, dialogue "
+        "line, and formatting detail. Never edit text inside <d>...</d>. Output only the complete "
+        "corrected prompt, with no explanation, no Markdown fences, and no <think> block."
+    )
+    user = (
+        "The H3 prompt below references media that is not attached this turn.\n"
+        "Problems:\n- " + "\n- ".join(problems) + "\n\n"
+        + _label_budget_note(n_images, n_videos, n_audios, "en") + "\n\n"
+        "How to fix: every <Picture N>, <Video N>, and <Audio N> must point to attached media; the "
+        "summary task-type prefix must use only task types supported by attached media. Remove any "
+        "subject_definitions or retention_analysis entry that describes unattached media; never "
+        "invent replacement media and never renumber surviving labels. Keep valid labels and all "
+        "non-label content intact. Rewrite the complete corrected prompt now.\n\n"
+        "[PREVIOUS OUTPUT]\n" + text + "\n[/PREVIOUS OUTPUT]"
+    )
+    repaired = ""
+    try:
+        repaired = _run_helper_generation(CLIP, system, user, sampling, node_id, max_tokens)
+    except Exception as exc:
+        print(f"[H3PromptWriter] 自动修补生成失败，改用确定性修正：{exc}", flush=True)
+    if not repaired or "overall_soundscape" not in repaired:
+        if repaired:
+            print("[H3PromptWriter] 自动修补结果格式不完整，改用确定性修正", flush=True)
+        repaired = text
+    else:
+        original_dialogues = [re.sub(r"\s+", " ", block) for block in _DIALOGUE_BLOCK_RE.findall(text)]
+        repaired_dialogues = [re.sub(r"\s+", " ", block) for block in _DIALOGUE_BLOCK_RE.findall(repaired)]
+        if repaired_dialogues != original_dialogues:
+            print("[H3PromptWriter] 自动修补改动了锁定台词，放弃该修补", flush=True)
+            repaired = text
+    remaining = _media_reference_problems(repaired, n_images, n_videos, n_audios)
+    if remaining:
+        repaired, label_changes = _sanitize_media_labels(
+            repaired, n_images, n_videos, n_audios, remap=True
+        )
+        repaired, task_changes = _sanitize_summary_tasks(
+            repaired, n_images, n_videos, n_audios
+        )
+        print(
+            "[H3PromptWriter] 自动修补后仍有引用问题，已确定性修正："
+            + "；".join(remaining)
+            + (f"；标签 {label_changes}" if label_changes else "")
+            + (f"；任务类型 {task_changes}" if task_changes else ""),
+            flush=True,
+        )
+        remaining = _media_reference_problems(repaired, n_images, n_videos, n_audios)
+    if remaining:
+        print(
+            "[H3PromptWriter] 警告：仍有无法自动消除的引用问题：" + "；".join(remaining),
+            flush=True,
+        )
+    return repaired
+
+
+def _make_dossier(CLIP, prompt, images, videos, sampling, node_id, language="zh", n_audios=0):
     if not images and not videos:
         return ""
-    system, user = _dossier_prompts(prompt, language)
+    system, user = _dossier_prompts(
+        prompt, language, len(images), len(videos), n_audios
+    )
     dossier = _run_helper_generation(
         CLIP, system, user, sampling, node_id, DOSSIER_MAX_TOKENS,
         images=images, videos=videos,
     )
     if not dossier:
         raise RuntimeError("[H3PromptWriter] 参考素材观察结果为空，无法继续。")
+    dossier, removed = _sanitize_media_labels(
+        dossier, len(images), len(videos), n_audios, remap=False
+    )
+    if removed:
+        print(
+            "[H3PromptWriter] 观察记录中清除了未接入的参考标签：" + "、".join(removed),
+            flush=True,
+        )
     return dossier
 
 
@@ -598,7 +851,7 @@ List what must not be added or changed, the user's explicit negative constraints
 Remember: this is an internal blueprint, not the final H3 prompt; do not write integrated_multimodal_description or any H3 field name, do not write <d>, and do not include any picture, video, audio, or subject reference label. Do not simply paraphrase the user's original sentence: invent and specify the action, reaction, camera, light, color, environment, texture, and sound the scene needs even when the user left them out. At the same time, do not add new people, dialogue, visible text, logos, or conflicting plot turns; follow everything the user explicitly specified."""
 
 
-def _blueprint_prompts(prompt, dossier, n_audios, language="zh"):
+def _blueprint_prompts(prompt, dossier, n_audios, language="zh", n_images=0, n_videos=0):
     has_observations = bool(dossier and dossier.strip())
     has_dialogue = bool(re.search(r"\{\{DIALOGUE_\d+\}\}", prompt or ""))
     if language == "en":
@@ -639,6 +892,7 @@ def _blueprint_prompts(prompt, dossier, n_audios, language="zh"):
             user = _render_template(
                 _BLUEPRINT_USER_ZH_NOREF, USER=prompt, DIALOGUE_NOTE=dialogue_note,
             )
+    user = user + "\n\n" + _label_budget_note(n_images, n_videos, n_audios, language)
     return system, user
 
 
@@ -647,14 +901,27 @@ def _mask_dialogue_markers(text):
     return re.sub(r"\{\{DIALOGUE_(\d+)\}\}", r"[LOCKED_DIALOGUE_\1]", text)
 
 
-def _make_creative_blueprint(CLIP, prompt, dossier, n_audios, sampling, node_id, language="zh"):
-    system, user = _blueprint_prompts(prompt, dossier, n_audios, language)
+def _make_creative_blueprint(
+    CLIP, prompt, dossier, n_audios, sampling, node_id, language="zh", n_images=0, n_videos=0
+):
+    system, user = _blueprint_prompts(
+        prompt, dossier, n_audios, language, n_images, n_videos
+    )
     blueprint = _run_helper_generation(
         CLIP, system, user, sampling, node_id, BLUEPRINT_MAX_TOKENS,
     )
     if not blueprint:
         raise RuntimeError("[H3PromptWriter] 创作蓝图生成结果为空，无法继续。")
-    return _mask_dialogue_markers(blueprint)
+    blueprint = _mask_dialogue_markers(blueprint)
+    blueprint, removed = _sanitize_media_labels(
+        blueprint, n_images, n_videos, n_audios, remap=False
+    )
+    if removed:
+        print(
+            "[H3PromptWriter] 创作蓝图中清除了未接入的参考标签：" + "、".join(removed),
+            flush=True,
+        )
+    return blueprint
 
 
 def _generate_text(clip, tokens, node_id, **sampling):
@@ -884,7 +1151,7 @@ class H3PromptWriter(io.ComfyNode):
         if guided:
             if images or videos:
                 dossier = _make_dossier(
-                    CLIP, prompt, images, videos, sampling, node_id, note_language
+                    CLIP, prompt, images, videos, sampling, node_id, note_language, len(audios)
                 )
                 print(
                     f"[H3PromptWriter] 参考素材观察完成（{len(dossier)} 字符），开始构思创作蓝图",
@@ -892,7 +1159,8 @@ class H3PromptWriter(io.ComfyNode):
                 )
             if writer_prompt.strip() or dossier:
                 blueprint = _make_creative_blueprint(
-                    CLIP, writer_prompt, dossier, len(audios), sampling, node_id, note_language
+                    CLIP, writer_prompt, dossier, len(audios), sampling, node_id, note_language,
+                    len(images), len(videos),
                 )
                 print(
                     f"[H3PromptWriter] 创作蓝图完成（{len(blueprint)} 字符），开始写 H3 提示词",
@@ -903,6 +1171,9 @@ class H3PromptWriter(io.ComfyNode):
                     notes += "<REFERENCE_OBSERVATIONS>\n" + dossier + "\n</REFERENCE_OBSERVATIONS>\n\n"
                 notes += "<CREATIVE_BLUEPRINT>\n" + blueprint + "\n</CREATIVE_BLUEPRINT>\n\n"
                 writer_prompt = notes + writer_prompt
+            writer_prompt = writer_prompt.rstrip() + "\n\n" + _writer_label_contract(
+                len(images), len(videos), len(audios)
+            )
 
         tokenize_kwargs = {
             "min_length": 1,
@@ -921,15 +1192,10 @@ class H3PromptWriter(io.ComfyNode):
         if guided:
             text = _normalize_first_shot_timestamp(text)
             text = _fill_dialogue_markers(text, dialogues)
-            check_text = re.sub(r"(?is)<d>.*?</d>", " ", text)
-            media_problems = _media_reference_problems(
-                check_text, len(images), len(videos), len(audios)
+            text = _repair_media_references(
+                CLIP, text, len(images), len(videos), len(audios), sampling, node_id, int(最大长度)
             )
-            if media_problems:
-                raise RuntimeError(
-                    "[H3PromptWriter] 输出引用了未接入的参考媒体：" + "；".join(media_problems)
-                    + "。请重试；若反复出现，请降低采样温度。"
-                )
+            text = _normalize_first_shot_timestamp(text)
 
         return io.NodeOutput(text, reasoning)
 
